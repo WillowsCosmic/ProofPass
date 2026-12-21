@@ -91,8 +91,10 @@ export async function signUpEmail(email: string, password: string, name: string)
   const data = await res.json();
   if (!res.ok) throw new Error(data.message || 'Sign-up failed');
   const uid = extractUserId(data);
-  if (uid && typeof window !== 'undefined') {
-    sessionStorage.setItem('proofpass_uid', uid);
+  const token = data?.token || data?.session?.token || data?.data?.token;
+  if (typeof window !== 'undefined') {
+    if (uid) sessionStorage.setItem('proofpass_uid', uid);
+    if (token) sessionStorage.setItem('proofpass_token', String(token));
   }
   return data;
 }
@@ -110,8 +112,10 @@ export async function signInEmail(email: string, password: string) {
   const data = await res.json();
   if (!res.ok) throw new Error(data.message || 'Sign-in failed');
   const uid = extractUserId(data);
-  if (uid && typeof window !== 'undefined') {
-    sessionStorage.setItem('proofpass_uid', uid);
+  const token = data?.token || data?.session?.token || data?.data?.token;
+  if (typeof window !== 'undefined') {
+    if (uid) sessionStorage.setItem('proofpass_uid', uid);
+    if (token) sessionStorage.setItem('proofpass_token', String(token));
   }
   return data;
 }
@@ -127,12 +131,7 @@ export async function getSession() {
     if (res.ok) {
       const data = await res.json();
       const uid = extractUserId(data);
-      if (uid) {
-        if (typeof window !== 'undefined') {
-          sessionStorage.setItem('proofpass_uid', uid);
-        }
-        return { userId: uid };
-      }
+      if (uid) return { userId: uid };
     }
   } catch {
     // Fall through to cached session user ID
@@ -148,6 +147,7 @@ export async function getSession() {
 export async function signOut() {
   if (typeof window !== 'undefined') {
     sessionStorage.removeItem('proofpass_uid');
+    sessionStorage.removeItem('proofpass_token');
   }
   await fetch(`${AMPLIFY_BACKEND_URL}/auth/sign-out`, {
     method: 'POST',
@@ -173,7 +173,26 @@ export async function anonRestQuery<T>(path: string): Promise<T> {
   }
   return res.json();
 }
-
+async function authedRest<T>(
+  path: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const res = await fetch(`${AMPLIFY_BACKEND_URL}/rest/${path}`, {
+    ...options,
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: AMPLIFY_BACKEND_PUBLISHABLE_KEY,
+      Prefer: 'return=representation',
+      ...((options.headers as Record<string, string>) || {}),
+    },
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(text || `REST ${res.status}`);
+  }
+  return text ? (JSON.parse(text) as T) : ([] as unknown as T);
+}
 // --- Domain Queries via Official SDK Query Builder ---
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -228,23 +247,6 @@ export const db = {
     return (data as Milestone[]) || [];
   },
 
-  updateMilestoneStatus: async (
-    id: string,
-    status: Milestone['status'],
-    extra: Partial<Milestone> = {}
-  ): Promise<Milestone[]> => {
-    const { data, error } = await client
-      .from('milestones')
-      .update({
-        status,
-        updated_at: new Date().toISOString(),
-        ...extra,
-      })
-      .eq('id', id)
-      .select('*');
-    if (error) throw new Error(error.message);
-    return (data as Milestone[]) || [];
-  },
 
   listTestCases: async (milestoneId: string): Promise<TestCase[]> => {
     const { data, error } = await client
@@ -269,17 +271,30 @@ export const db = {
     if (error) throw new Error(error.message);
     return (data as TestCase[]) || [];
   },
-
   updateTestCaseStatus: async (
     id: string,
-    status: TestCase['status'],
-    tester_notes?: string
+    status: TestCase['status']
   ): Promise<TestCase[]> => {
     const { data, error } = await client
       .from('test_cases')
       .update({
         status,
-        ...(tester_notes !== undefined ? { tester_notes } : {}),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .select('*');
+    if (error) throw new Error(error.message);
+    return (data as TestCase[]) || [];
+  },
+
+  updateTestCaseEvidence: async (
+    id: string,
+    evidence_json: Record<string, unknown>
+  ): Promise<TestCase[]> => {
+    const { data, error } = await client
+      .from('test_cases')
+      .update({
+        evidence_json,
         updated_at: new Date().toISOString(),
       })
       .eq('id', id)
@@ -300,7 +315,7 @@ export const db = {
     );
     return { project, milestones };
   },
-  listAuditEvents: async (milestoneId: string): Promise<AuditEvent[]> => {
+listAuditEvents: async (milestoneId: string): Promise<AuditEvent[]> => {
     const { data, error } = await client
       .from('audit_events')
       .select('*')
@@ -326,5 +341,23 @@ export const db = {
       .select('*');
     if (error) throw new Error(error.message);
     return (data as AuditEvent[]) || [];
+  },
+
+  updateMilestoneStatus: async (
+    id: string,
+    status: Milestone['status'],
+    extra: Partial<Milestone> = {}
+  ): Promise<Milestone[]> => {
+    const { data, error } = await client
+      .from('milestones')
+      .update({
+        status,
+        updated_at: new Date().toISOString(),
+        ...extra,
+      })
+      .eq('id', id)
+      .select('*');
+    if (error) throw new Error(error.message);
+    return (data as Milestone[]) || [];
   },
 };

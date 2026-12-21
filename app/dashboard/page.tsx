@@ -33,6 +33,11 @@ export default function DashboardPage() {
     const [testTitle, setTestTitle] = useState('');
     const [expectedBehavior, setExpectedBehavior] = useState('');
     const [targetRoute, setTargetRoute] = useState('/');
+    const [showPreview, setShowPreview] = useState(false);
+    const [probeEvents, setProbeEvents] = useState<
+        Array<{ type: string; route: string; timestamp: string; payload: Record<string, unknown> }>
+    >([]);
+    const [activeRoute, setActiveRoute] = useState<string>('/');
 
     async function selectProject(proj: Project) {
         setSelectedProject(proj);
@@ -51,7 +56,7 @@ export default function DashboardPage() {
         setTestCases(tcs);
     }
 
-    async function handleCreateProject(e: React.SubmitEvent<HTMLFormElement>) {
+    async function handleCreateProject(e: React.FormEvent<HTMLFormElement>) {
         e.preventDefault();
         if (!userId) return;
         setError('');
@@ -72,7 +77,6 @@ export default function DashboardPage() {
             setError(e instanceof Error ? e.message : 'Failed to create project');
         }
     }
-
 
     async function handleCreateMilestone(e: React.FormEvent) {
         e.preventDefault();
@@ -158,6 +162,7 @@ export default function DashboardPage() {
             }
 
             if (!res.ok) throw new Error(signed.error || 'KMS signing failed');
+
             // 3. Append tamper-evident entry to audit_events
             await db.appendAuditEvent({
                 project_id: selectedProject.id,
@@ -186,6 +191,7 @@ export default function DashboardPage() {
             setError(e instanceof Error ? e.message : 'Failed to verify milestone');
         }
     }
+
     async function refreshProjects() {
         try {
             const list = await db.listProjects();
@@ -197,6 +203,7 @@ export default function DashboardPage() {
             setError(e instanceof Error ? e.message : 'Failed to load projects');
         }
     }
+
     useEffect(() => {
         (async () => {
             const session = await getSession();
@@ -210,34 +217,59 @@ export default function DashboardPage() {
     }, [router]);
 
     async function handleGenerateAiTests() {
-  if (!selectedMilestone || !selectedProject) return;
-  setError('');
-  try {
-    const res = await fetch('/api/generate-tests', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        projectName: selectedProject.name,
-        milestoneTitle: selectedMilestone.title,
-        commitSha: selectedMilestone.commit_sha,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'AI generation failed');
+        if (!selectedMilestone || !selectedProject) return;
+        setError('');
+        try {
+            const res = await fetch('/api/generate-tests', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    projectName: selectedProject.name,
+                    milestoneTitle: selectedMilestone.title,
+                    commitSha: selectedMilestone.commit_sha,
+                }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'AI generation failed');
 
-    for (const tc of data.tests || []) {
-      await db.createTestCase({
-        milestone_id: selectedMilestone.id,
-        title: tc.title,
-        expected_behavior: tc.expected_behavior,
-        target_route: tc.target_route || '/',
-      });
+            for (const tc of data.tests || []) {
+                await db.createTestCase({
+                    milestone_id: selectedMilestone.id,
+                    title: tc.title,
+                    expected_behavior: tc.expected_behavior,
+                    target_route: tc.target_route || '/',
+                });
+            }
+            await selectMilestone(selectedMilestone);
+        } catch (e: unknown) {
+            setError(e instanceof Error ? e.message : 'Failed to generate AI test cases');
+        }
     }
-    await selectMilestone(selectedMilestone);
-  } catch (e: unknown) {
-    setError(e instanceof Error ? e.message : 'Failed to generate AI test cases');
-  }
-}
+
+    useEffect(() => {
+        function handleProbeMessage(event: MessageEvent) {
+            if (event.data?.source !== 'proofpass-probe') return;
+            const { type, route, timestamp, payload } = event.data;
+            if (route) setActiveRoute(route);
+            setProbeEvents((prev) => [{ type, route, timestamp, payload }, ...prev].slice(0, 20));
+        }
+        window.addEventListener('message', handleProbeMessage);
+        return () => window.removeEventListener('message', handleProbeMessage);
+    }, []);
+
+    async function handleAttachEvidence(tcId: string) {
+        try {
+            await db.updateTestCaseEvidence(tcId, {
+                captured_at: new Date().toISOString(),
+                active_route: activeRoute,
+                error_count: probeEvents.filter((e) => e.type !== 'ROUTE_CHANGE').length,
+                events: probeEvents.slice(0, 10),
+            });
+            if (selectedMilestone) await selectMilestone(selectedMilestone);
+        } catch (e: unknown) {
+            setError(e instanceof Error ? e.message : 'Failed to attach evidence');
+        }
+    }
 
     return (
         <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -302,34 +334,20 @@ export default function DashboardPage() {
                             <div
                                 key={p.id}
                                 onClick={() => selectProject(p)}
-                                className={`cursor-pointer rounded-lg border p-2.5 text-xs transition ${selectedProject?.id === p.id
-                                    ? 'border-emerald-500 bg-emerald-950/30'
-                                    : 'border-slate-800 hover:border-slate-700'
-                                    }`}
-                            >
-                                <div className="font-semibold">{p.name}</div>
-                                <div className="text-slate-400 mt-0.5">/verify/{p.public_slug}</div>
-                            </div>
-                        ))}
-                    </div>
-                </section>
-
-                {/* Column 2: Milestones */}
-                <section className="lg:col-span-4 space-y-4">
-                    {selectedProject ? (
-                        <>
-                            <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 flex items-center justify-between">
-                                <div>
-                                    <h2 className="text-base font-bold">{selectedProject.name}</h2>
-                                    <p className="text-xs text-slate-400">Slug: {selectedProject.public_slug}</p>
+                                className={`cursor-pointer rounded-lg border p-2.5 text-xs transition ${selectedProject?.id === p.id ? 'border-emerald-500 bg-emerald-950/30' : 'border-slate-800 hover:border-slate-700' }`} > <div className="font-semibold">{p.name}</div> <div className="text-slate-400 mt-0.5">/verify/{p.public_slug}</div> </div> ))} </div> </section>  {/* Column 2: Milestones */} <section className="lg:col-span-4 space-y-4"> {selectedProject ? ( <> <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-3"> <div> <h2 className="text-base font-bold">{selectedProject.name}</h2> <p className="text-xs text-slate-400">Slug: {selectedProject.public_slug}</p> </div> <div className="flex flex-wrap items-center gap-2"> <Link href={`/verify/${selectedProject.public_slug}`}
+                                        target="_blank"
+                                        className="rounded border border-emerald-600 px-2.5 py-1 text-xs text-emerald-400 hover:bg-emerald-950"
+                                    >
+                                        Open Public Certificate ↗
+                                    </Link>
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowPreview((v) => !v)}
+                                        className="rounded border border-sky-600/70 bg-sky-950/50 hover:bg-sky-900/50 px-2.5 py-1 text-xs font-medium text-sky-300"
+                                    >
+                                        {showPreview ? 'Hide Staging Preview' : 'Split-Screen Preview'}
+                                    </button>
                                 </div>
-                                <Link
-                                    href={`/verify/${selectedProject.public_slug}`}
-                                    target="_blank"
-                                    className="rounded border border-emerald-600 px-2.5 py-1 text-xs text-emerald-400 hover:bg-emerald-950"
-                                >
-                                    Open Public Certificate ↗
-                                </Link>
                             </div>
 
                             <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
@@ -459,6 +477,13 @@ export default function DashboardPage() {
                                         </div>
                                         <div className="flex gap-1.5 shrink-0">
                                             <button
+                                                type="button"
+                                                onClick={() => handleAttachEvidence(tc.id)}
+                                                className="rounded border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800"
+                                            >
+                                                Attach Probe
+                                            </button>
+                                            <button
                                                 onClick={() => toggleTestStatus(tc, 'PASS')}
                                                 className={`rounded px-2.5 py-1 text-xs font-semibold ${tc.status === 'PASS'
                                                     ? 'bg-emerald-600 text-white'
@@ -488,6 +513,76 @@ export default function DashboardPage() {
                     )}
                 </section>
             </div>
+
+            {showPreview && selectedProject && (
+                <section className="mx-6 mb-6 grid grid-cols-1 lg:grid-cols-3 gap-4 rounded-2xl border border-slate-800 bg-slate-900 p-4">
+                    <div className="lg:col-span-2 space-y-2">
+                        <div className="flex items-center justify-between text-xs">
+                            <span className="font-semibold text-slate-200">
+                                Live Staging Preview — <span className="font-mono text-sky-400">{activeRoute}</span>
+                            </span>
+                            <span className="font-mono text-slate-500 truncate max-w-xs">
+                                {selectedProject.target_preview_url || 'No staging URL configured'}
+                            </span>
+                        </div>
+                        {selectedProject.target_preview_url ? (
+                            <iframe
+                                src={selectedProject.target_preview_url}
+                                title="Staging Preview"
+                                className="w-full h-[460px] rounded-xl border border-slate-700 bg-white"
+                                sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+                            />
+                        ) : (
+                            <div className="flex h-[460px] items-center justify-center rounded-xl border border-dashed border-slate-700 bg-slate-950 text-xs text-slate-400">
+                                Add a Staging URL to this project to inspect it live side-by-side.
+                            </div>
+                        )}
+                    </div>
+
+                    <div className="flex flex-col space-y-2">
+                        <div className="flex items-center justify-between text-xs">
+                            <span className="font-semibold text-slate-200">
+                                Probe Telemetry ({probeEvents.length})
+                            </span>
+                            <button
+                                type="button"
+                                onClick={() => setProbeEvents([])}
+                                className="text-slate-400 hover:text-slate-200"
+                            >
+                                Clear
+                            </button>
+                        </div>
+                        <div className="flex-1 overflow-y-auto h-[460px] rounded-xl border border-slate-800 bg-slate-950 p-3 space-y-2 text-[11px] font-mono">
+                            {probeEvents.length === 0 ? (
+                                <p className="text-slate-500">
+                                    Waiting for events from <code className="text-slate-300">/probe.js</code>...
+                                </p>
+                            ) : (
+                                probeEvents.map((ev, idx) => (
+                                    <div key={idx} className="rounded border border-slate-800 bg-slate-900 p-2 space-y-1">
+                                        <div className="flex items-center justify-between">
+                                            <span
+                                                className={
+                                                    ev.type === 'ROUTE_CHANGE'
+                                                        ? 'text-sky-400 font-bold'
+                                                        : 'text-rose-400 font-bold'
+                                                }
+                                            >
+                                                {ev.type}
+                                            </span>
+                                            <span className="text-slate-500">
+                                                {new Date(ev.timestamp).toLocaleTimeString()}
+                                            </span>
+                                        </div>
+                                        <div className="text-slate-400 break-all">{ev.route}</div>
+                                        <div className="text-slate-300 break-all">{JSON.stringify(ev.payload)}</div>
+                                    </div>
+                                ))
+                            )}
+                        </div>
+                    </div>
+                </section>
+            )}
         </div>
     );
 }
