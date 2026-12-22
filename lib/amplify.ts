@@ -1,10 +1,15 @@
 // lib/amplify.ts
 import { createClient } from '@aws-amplifygen3/backend-client-js';
 
+const isDev = process.env.NODE_ENV === 'development';
+
 export const AMPLIFY_BACKEND_URL =
-  process.env.NEXT_PUBLIC_AMPLIFY_BACKEND_URL || 'http://localhost:3001';
+  process.env.NEXT_PUBLIC_AMPLIFY_BACKEND_URL ||
+  (isDev ? 'http://localhost:3001' : '');
+
 export const AMPLIFY_BACKEND_PUBLISHABLE_KEY =
-  process.env.NEXT_PUBLIC_AMPLIFY_BACKEND_PUBLISHABLE_KEY || 'hpk_v1.local';
+  process.env.NEXT_PUBLIC_AMPLIFY_BACKEND_PUBLISHABLE_KEY ||
+  (isDev ? 'hpk_v1.local' : '');
 
 export const amplify = createClient(
   AMPLIFY_BACKEND_URL,
@@ -100,22 +105,17 @@ export async function signUpEmail(email: string, password: string, name: string)
 }
 
 export async function signInEmail(email: string, password: string) {
-  const res = await fetch(`${AMPLIFY_BACKEND_URL}/auth/sign-in/email`, {
+  const res = await fetch('/api/auth/sign-in', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      apikey: AMPLIFY_BACKEND_PUBLISHABLE_KEY,
-    },
-    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
     body: JSON.stringify({ email, password }),
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.message || 'Sign-in failed');
   const uid = extractUserId(data);
-  const token = data?.token || data?.session?.token || data?.data?.token;
-  if (typeof window !== 'undefined') {
-    if (uid) sessionStorage.setItem('proofpass_uid', uid);
-    if (token) sessionStorage.setItem('proofpass_token', String(token));
+  if (typeof window !== 'undefined' && uid) {
+    sessionStorage.setItem('proofpass_uid', uid);
   }
   return data;
 }
@@ -173,23 +173,27 @@ export async function anonRestQuery<T>(path: string): Promise<T> {
   }
   return res.json();
 }
-async function authedRest<T>(
+async function apiFetch<T>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
-  const res = await fetch(`${AMPLIFY_BACKEND_URL}/rest/${path}`, {
+  const token =
+    typeof window !== 'undefined'
+      ? sessionStorage.getItem('proofpass_token')
+      : null;
+
+  const res = await fetch(`/api/${path}`, {
     ...options,
-    credentials: 'include',
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
-      apikey: AMPLIFY_BACKEND_PUBLISHABLE_KEY,
-      Prefer: 'return=representation',
+      ...(token ? { 'x-session-token': token } : {}),
       ...((options.headers as Record<string, string>) || {}),
     },
   });
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(text || `REST ${res.status}`);
+    throw new Error(text || `API ${res.status}`);
   }
   return text ? (JSON.parse(text) as T) : ([] as unknown as T);
 }
@@ -198,14 +202,10 @@ async function authedRest<T>(
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const client = amplify as any;
 
+// Replace the `client.from(...)` calls in `db` with `authedRest`:
 export const db = {
   listProjects: async (): Promise<Project[]> => {
-    const { data, error } = await client
-      .from('projects')
-      .select('*')
-      .order('created_at', { ascending: false });
-    if (error) throw new Error(error.message);
-    return (data as Project[]) || [];
+    return apiFetch<Project[]>('projects');
   },
 
   createProject: async (payload: {
@@ -215,22 +215,16 @@ export const db = {
     repo_url?: string;
     target_preview_url?: string;
   }): Promise<Project[]> => {
-    const { data, error } = await client
-      .from('projects')
-      .insert(payload)
-      .select('*');
-    if (error) throw new Error(error.message);
-    return (data as Project[]) || [];
+    return apiFetch<Project[]>('projects', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 
   listMilestones: async (projectId: string): Promise<Milestone[]> => {
-    const { data, error } = await client
-      .from('milestones')
-      .select('*')
-      .eq('project_id', projectId)
-      .order('created_at', { ascending: false });
-    if (error) throw new Error(error.message);
-    return (data as Milestone[]) || [];
+    return apiFetch<Milestone[]>(
+      `milestones?project_id=${encodeURIComponent(projectId)}`
+    );
   },
 
   createMilestone: async (payload: {
@@ -239,23 +233,16 @@ export const db = {
     description?: string;
     commit_sha?: string;
   }): Promise<Milestone[]> => {
-    const { data, error } = await client
-      .from('milestones')
-      .insert(payload)
-      .select('*');
-    if (error) throw new Error(error.message);
-    return (data as Milestone[]) || [];
+    return apiFetch<Milestone[]>('milestones', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 
-
   listTestCases: async (milestoneId: string): Promise<TestCase[]> => {
-    const { data, error } = await client
-      .from('test_cases')
-      .select('*')
-      .eq('milestone_id', milestoneId)
-      .order('created_at', { ascending: true });
-    if (error) throw new Error(error.message);
-    return (data as TestCase[]) || [];
+    return apiFetch<TestCase[]>(
+      `test-cases?milestone_id=${encodeURIComponent(milestoneId)}`
+    );
   },
 
   createTestCase: async (payload: {
@@ -264,43 +251,30 @@ export const db = {
     expected_behavior: string;
     target_route?: string;
   }): Promise<TestCase[]> => {
-    const { data, error } = await client
-      .from('test_cases')
-      .insert(payload)
-      .select('*');
-    if (error) throw new Error(error.message);
-    return (data as TestCase[]) || [];
+    return apiFetch<TestCase[]>('test-cases', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
+
   updateTestCaseStatus: async (
     id: string,
     status: TestCase['status']
   ): Promise<TestCase[]> => {
-    const { data, error } = await client
-      .from('test_cases')
-      .update({
-        status,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', id)
-      .select('*');
-    if (error) throw new Error(error.message);
-    return (data as TestCase[]) || [];
+    return apiFetch<TestCase[]>(`test-cases?id=${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    });
   },
 
   updateTestCaseEvidence: async (
     id: string,
     evidence_json: Record<string, unknown>
   ): Promise<TestCase[]> => {
-    const { data, error } = await client
-      .from('test_cases')
-      .update({
-        evidence_json,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', id)
-      .select('*');
-    if (error) throw new Error(error.message);
-    return (data as TestCase[]) || [];
+    return apiFetch<TestCase[]>(`test-cases?id=${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ evidence_json }),
+    });
   },
 
   // Public unauthenticated lookup for /verify/[slug]
@@ -315,14 +289,11 @@ export const db = {
     );
     return { project, milestones };
   },
-listAuditEvents: async (milestoneId: string): Promise<AuditEvent[]> => {
-    const { data, error } = await client
-      .from('audit_events')
-      .select('*')
-      .eq('milestone_id', milestoneId)
-      .order('created_at', { ascending: true });
-    if (error) throw new Error(error.message);
-    return (data as AuditEvent[]) || [];
+
+  listAuditEvents: async (milestoneId: string): Promise<AuditEvent[]> => {
+    return apiFetch<AuditEvent[]>(
+      `audit-events?milestone_id=${encodeURIComponent(milestoneId)}`
+    );
   },
 
   appendAuditEvent: async (payload: {
@@ -335,12 +306,10 @@ listAuditEvents: async (milestoneId: string): Promise<AuditEvent[]> => {
     event_hash: string;
     kms_signature: string;
   }): Promise<AuditEvent[]> => {
-    const { data, error } = await client
-      .from('audit_events')
-      .insert(payload)
-      .select('*');
-    if (error) throw new Error(error.message);
-    return (data as AuditEvent[]) || [];
+    return apiFetch<AuditEvent[]>('audit-events', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 
   updateMilestoneStatus: async (
@@ -348,16 +317,9 @@ listAuditEvents: async (milestoneId: string): Promise<AuditEvent[]> => {
     status: Milestone['status'],
     extra: Partial<Milestone> = {}
   ): Promise<Milestone[]> => {
-    const { data, error } = await client
-      .from('milestones')
-      .update({
-        status,
-        updated_at: new Date().toISOString(),
-        ...extra,
-      })
-      .eq('id', id)
-      .select('*');
-    if (error) throw new Error(error.message);
-    return (data as Milestone[]) || [];
+    return apiFetch<Milestone[]>(`milestones?id=${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status, ...extra }),
+    });
   },
 };

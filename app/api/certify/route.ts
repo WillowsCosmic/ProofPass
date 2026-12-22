@@ -5,6 +5,15 @@ import { KMSClient, SignCommand } from '@aws-sdk/client-kms';
 
 const kms = new KMSClient({
   region: process.env.AWS_REGION || 'ap-south-1',
+  ...(process.env.KMS_SIGNER_ACCESS_KEY_ID &&
+  process.env.KMS_SIGNER_SECRET_ACCESS_KEY
+    ? {
+        credentials: {
+          accessKeyId: process.env.KMS_SIGNER_ACCESS_KEY_ID,
+          secretAccessKey: process.env.KMS_SIGNER_SECRET_ACCESS_KEY,
+        },
+      }
+    : {}),
 });
 
 export async function POST(req: NextRequest) {
@@ -12,7 +21,7 @@ export async function POST(req: NextRequest) {
     const keyId = process.env.PROOF_PASS_KMS_KEY_ID;
     if (!keyId) {
       return NextResponse.json(
-        { error: 'PROOF_PASS_KMS_KEY_ID is not set in .env.local' },
+        { error: 'PROOF_PASS_KMS_KEY_ID is not set in environment variables' },
         { status: 500 }
       );
     }
@@ -42,12 +51,14 @@ export async function POST(req: NextRequest) {
       verifiedAt,
       actorId: actorId || project.owner_id,
       prevEventHash: previousHash,
-      checks: testCases.map((tc: { id: string; title: string; status: string; target_route: string }) => ({
-        id: tc.id,
-        title: tc.title,
-        status: tc.status,
-        route: tc.target_route,
-      })),
+      checks: testCases.map(
+        (tc: { id: string; title: string; status: string; target_route: string }) => ({
+          id: tc.id,
+          title: tc.title,
+          status: tc.status,
+          route: tc.target_route,
+        })
+      ),
     };
 
     const digestBuffer = crypto
